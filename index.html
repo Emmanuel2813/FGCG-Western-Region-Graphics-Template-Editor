@@ -19,6 +19,16 @@
   <p>Drag to position your picture in the frame.</p>
   <div class="row"><button id="cropCancel">Cancel</button><button id="cropOk" class="primary">Use this</button></div>
 </dialog>
+<p id="problem" role="alert" style="margin:16px;font-weight:700;color:#c01c22;white-space:pre-line"></p>
+<script>
+// Shows on the page why the site did not start.
+function problem(t){ document.getElementById('problem').textContent += t + '\n'; }
+addEventListener('error', e => {
+  if (e.target && e.target.tagName === 'SCRIPT') problem('This file did not load: ' + e.target.getAttribute('src'));
+  else if (e.message) problem('Error in ' + String(e.filename).split('/').pop() + ', line ' + e.lineno + ': ' + e.message);
+}, true);
+setTimeout(() => { if (!document.getElementById('nav').children.length) problem('The site has not started. Send a screenshot of this message.'); }, 10000);
+</script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
 <script src="config.js"></script>
 <script src="store.js"></script>

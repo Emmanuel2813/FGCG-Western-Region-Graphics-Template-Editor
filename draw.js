@@ -59,6 +59,29 @@ function layout(t, value) {
 }
 const heightOf = (i, value) => i.type === 'text' ? layout(i, value).h : i.h;
 
+// A second color turns the fill into a gradient across the item's box.
+function paintOf(ctx, i, w, h) {
+  if (!i.gradient) return i.color;
+  const a = (i.angle ?? 90) * Math.PI / 180, x = Math.cos(a), y = Math.sin(a), r = (Math.abs(x) * w + Math.abs(y) * h) / 2;
+  const g = ctx.createLinearGradient(-x * r, -y * r, x * r, y * r);
+  g.addColorStop(0, i.color); g.addColorStop(1, i.color2 || '#ed3237'); return g;
+}
+// Outline and shadow sizes are percentages of the font size, so they stay in proportion.
+function drawText(ctx, i, l, tx, y) {
+  const each = fn => l.lines.forEach((s, n) => fn(s, tx, y + (n + .5) * l.size * i.leading));
+  const shadow = on => {
+    ctx.shadowColor = on ? i.shadowColor || '#000000' : 'transparent';
+    ctx.shadowBlur = on ? l.size * (i.shadowBlur ?? 12) / 100 : 0;
+    ctx.shadowOffsetX = ctx.shadowOffsetY = on ? l.size * (i.shadowOffset ?? 6) / 100 : 0;
+  };
+  if (i.outline) {
+    ctx.lineJoin = 'round'; ctx.lineWidth = l.size * (i.outlineWidth ?? 6) / 50; ctx.strokeStyle = i.outlineColor || '#ffffff';
+    if (i.shadow) shadow(true);
+    each((...a) => ctx.strokeText(...a)); shadow(false);
+  } else if (i.shadow) { shadow(true); each((...a) => ctx.fillText(...a)); shadow(false); }
+  each((...a) => ctx.fillText(...a));
+}
+
 // values: answers by item id. final: leave out empty inputs and placeholders.
 function render(ctx, doc, {values, final} = {}) {
   ctx.clearRect(0, 0, doc.w, doc.h);
@@ -76,11 +99,11 @@ function render(ctx, doc, {values, final} = {}) {
       const l = layout(i, value);
       ctx.font = fontOf(i, l.size); ctx.textBaseline = 'middle'; ctx.textAlign = i.align;
       const tx = i.align === 'left' ? x : i.align === 'right' ? -x : 0;
-      l.lines.forEach((s, n) => ctx.fillText(s, tx, y + (n + .5) * l.size * i.leading));
+      ctx.fillStyle = paintOf(ctx, i, i.w, h); drawText(ctx, i, l, tx, y);
     } else {
       ctx.beginPath();
       shapePath(ctx, i.type === 'oval' ? 'circle' : i.type === 'image' ? shapeOf(i) : 'rect', x, y, i.w, h, i.radius || 0);
-      if (i.type !== 'image') ctx.fill();
+      if (i.type !== 'image') { ctx.fillStyle = paintOf(ctx, i, i.w, h); ctx.fill(); }
       else {
         const src = value || (faded ? '' : i.src), img = src && cache.get(src + '#el');
         if (img?.ready) {
@@ -163,9 +186,36 @@ async function crop(src, ratio, shape = 'rect', radius = 0) {
   });
 }
 
-// Runs in the visitor's browser. The first use downloads a model of several tens of MB.
-async function removeBg(src) {
-  const lib = await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
-  const blob = await (lib.removeBackground || lib.default)(await toBlob(src));
+// Background removal runs in the visitor's browser. Graphics chip when there is one, otherwise the small model.
+let bgSetup = null;
+function bgTools() {
+  if (!bgSetup) bgSetup = (async () => {
+    const lib = await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
+    let gpu = false;
+    try { gpu = !!(await navigator.gpu?.requestAdapter()); } catch (e) {}
+    return {lib, gpu};
+  })().catch(e => { bgSetup = null; throw e; });
+  return bgSetup;
+}
+const bgConfig = (gpu, onProgress) => ({
+  device: gpu ? 'gpu' : 'cpu', model: gpu ? 'isnet_fp16' : 'isnet_quint8', output: {format: 'image/png'},
+  progress: (key, done, total) => { if (onProgress && key.startsWith('fetch') && total) onProgress(Math.round(done / total * 100)); }
+});
+// Starts the download early, while the person is still choosing and positioning the picture.
+async function preloadBg() {
+  try { const {lib, gpu} = await bgTools(); await lib.preload?.(bgConfig(gpu)); } catch (e) { console.warn(e); }
+}
+async function shrink(src, max) {
+  const img = await image(src), k = max / Math.max(img.width, img.height);
+  if (k >= 1) return src;
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); return c.toDataURL('image/png');
+}
+async function removeBg(src, onProgress) {
+  const {lib, gpu} = await bgTools(), run = lib.removeBackground || lib.default;
+  const input = await toBlob(await shrink(src, 1024));
+  let blob;
+  try { blob = await run(input, bgConfig(gpu, onProgress)); }
+  catch (e) { if (!gpu) throw e; console.warn(e); blob = await run(input, bgConfig(false, onProgress)); }
   return new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(blob); });
 }

@@ -112,6 +112,7 @@ async function team() {
 }
 
 /* ---------- Template builder ---------- */
+const progressText = pct => say(pct < 100 ? `Getting the background remover ready: ${pct}%` : 'Removing the background…');
 async function builder(id) {
   const found = id && await store.getTemplate(id);
   const doc = found ? structuredClone(found) : {id:uuid(), name:'', listed:false, w:1080, h:1350, bg:'', items:[]};
@@ -144,6 +145,18 @@ async function builder(id) {
       return el('div', {}, field('Color', input), el('div', {className:'swatches'}, ...SWATCHES.map(c =>
         el('button', {type:'button', style:`background:${c}`, 'aria-label':`Color ${c}`, onclick:() => { i.color = input.value = c; draw(); }}))));
     };
+    // Gradient for text and shapes; outline and shadow for text.
+    function effects(i) {
+      const toggle = (label, key) => checkbox(label, i[key], v => { i[key] = v; panel(); draw(); });
+      const pick = (label, key, start) => field(label, el('input', {type:'color', value:i[key] || start, oninput:e => { i[key] = e.target.value; draw(); }}));
+      const slide = (label, key, min, max, start) => field(label, el('input', {type:'range', min, max, step:1, value:i[key] ?? start, oninput:e => { i[key] = +e.target.value; draw(); }}));
+      const parts = [toggle('Gradient (two colors)', 'gradient'),
+        ...(i.gradient ? [pick('Second color', 'color2', '#ed3237'), slide('Gradient direction', 'angle', 0, 360, 90)] : [])];
+      if (i.type === 'text') parts.push(
+        toggle('Outline', 'outline'), ...(i.outline ? [pick('Outline color', 'outlineColor', '#ffffff'), slide('Outline thickness', 'outlineWidth', 1, 20, 6)] : []),
+        toggle('Shadow', 'shadow'), ...(i.shadow ? [pick('Shadow color', 'shadowColor', '#000000'), slide('Shadow softness', 'shadowBlur', 0, 40, 12), slide('Shadow distance', 'shadowOffset', -20, 20, 6)] : []));
+      return el('div', {className:'effects'}, el('h2', {}, 'Effects'), ...parts);
+    }
     const setPicture = (i, pic) => { i.src = pic.src; };
     function panel() {
       const i = item(); format.replaceChildren(el('h2', {}, 'Selected item'));
@@ -166,7 +179,7 @@ async function builder(id) {
             checkbox('Bold', i.bold, async v => { i.bold = v; await preload(doc); draw(); }),
             checkbox('Italic', i.italic, async v => { i.italic = v; await preload(doc); draw(); })),
           field('Align', el('select', {onchange:e => { i.align = e.target.value; draw(); }}, ...['left','center','right'].map(a => el('option', {value:a, selected:a === i.align}, a)))),
-          range('Line spacing', i, 'leading', .8, 2, .05), colour(i));
+          range('Line spacing', i, 'leading', .8, 2, .05), colour(i), effects(i));
       } else {
         format.append(el('div', {className:'row'}, num('Width', i, 'w', 10), num('Height', i, 'h', 10)));
         if (i.type === 'image') {
@@ -174,8 +187,8 @@ async function builder(id) {
             filePick(i.src ? 'Replace picture' : 'Choose picture', async f => { setPicture(i, await readPicture(f, 2000)); await preload(doc); panel(); draw(); }),
             i.src && button('Position picture', async () => { const c = await crop(i.src, i.w / i.h, shapeOf(i), i.radius); if (c) { setPicture(i, c); await preload(doc); draw(); } }),
             i.src && button('Remove background', async () => {
-              say('Removing the background. The first time can take a few minutes…');
-              try { i.src = await removeBg(i.src); } catch (e) { console.error(e); throw new Error('Background removal failed. Check your connection and try again.'); }
+              say('Removing the background…');
+              try { i.src = await removeBg(i.src, progressText); } catch (e) { console.error(e); throw new Error('Background removal failed. Check your connection and try again.'); }
               await preload(doc); panel(); draw(); say('Background removed.');
             }),
             field('Frame shape', el('select', {onchange:e => { i.shape = e.target.value; i.round = false; panel(); draw(); }},
@@ -183,7 +196,7 @@ async function builder(id) {
             i.ask && field('Background removal', el('select', {onchange:e => i.removal = e.target.value},
               ...[['optional','Optional: the person chooses'], ['always','Always remove it'], ['off','Do not offer it']].map(([v, t]) => el('option', {value:v, selected:v === (i.removal || 'optional')}, t)))),
             shapeOf(i) === 'rect' && range('Rounded corners', i, 'radius', 0, 50, 1));
-        } else format.append(colour(i), i.type === 'rect' && range('Rounded corners', i, 'radius', 0, 50, 1));
+        } else format.append(colour(i), effects(i), i.type === 'rect' && range('Rounded corners', i, 'radius', 0, 50, 1));
       }
       const move = step => { const a = doc.items, n = a.indexOf(i), m = n + step; if (m >= 0 && m < a.length) { [a[n], a[m]] = [a[m], a[n]]; draw(); } };
       format.append(range('Opacity', i, 'opacity', .05, 1, .05), num('Rotation (degrees)', i, 'rot', -360), el('div', {className:'row'},
@@ -272,18 +285,18 @@ async function fill(id) {
       };
       const mode = i.removal || 'optional';
       const strip = async () => {
-        const mine = version; busy++; values[i.id] = null; changed(); say('Removing the background. The first time can take a few minutes…');
+        const mine = version; busy++; values[i.id] = null; changed(); say('Removing the background…');
         try {
-          const result = await removeBg(cropped);
+          const result = await removeBg(cropped, progressText);
           if (mine === version) { await show(result); say('Background removed.'); }
         } catch (e) { console.error(e); say('Background removal failed. Check your connection, then press "Adjust picture" to try again.'); }
         busy--;
       };
       const toggle = checkbox('Remove background', false, async (on, box) => {
         if (!on) return show(cropped);
-        const mine = version; busy++; box.disabled = true; say('Removing the background. The first time can take a few minutes…');
+        const mine = version; busy++; box.disabled = true; say('Removing the background…');
         try {
-          const result = cut || await removeBg(cropped);
+          const result = cut || await removeBg(cropped, progressText);
           if (mine === version) { cut = result; if (box.checked) await show(cut); say('Background removed. Untick to bring it back.'); }
         } catch (e) { console.error(e); box.checked = false; say('Background removal failed. You can continue with the original picture.'); }
         busy--; box.disabled = false;
@@ -291,6 +304,7 @@ async function fill(id) {
       tools.append(button('Adjust picture', doCrop));
       if (mode === 'optional') tools.append(toggle);
       form.append(el('div', {}, el('div', {}, label), filePick('Choose picture', async f => {
+        if (mode !== 'off') preloadBg();
         const p = await readPicture(f, 1600); original = p.src; version++;
         cropped = p.src; cut = null; toggle.querySelector('input').checked = false;
         tools.hidden = false; if (mode !== 'always') await show(p.src);
