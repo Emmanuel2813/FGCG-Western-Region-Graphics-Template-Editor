@@ -186,36 +186,11 @@ async function crop(src, ratio, shape = 'rect', radius = 0) {
   });
 }
 
-// Background removal runs in the visitor's browser. Graphics chip when there is one, otherwise the small model.
-let bgSetup = null;
-function bgTools() {
-  if (!bgSetup) bgSetup = (async () => {
-    const lib = await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
-    let gpu = false;
-    try { gpu = !!(await navigator.gpu?.requestAdapter()); } catch (e) {}
-    return {lib, gpu};
-  })().catch(e => { bgSetup = null; throw e; });
-  return bgSetup;
-}
-const bgConfig = (gpu, onProgress) => ({
-  device: gpu ? 'gpu' : 'cpu', model: gpu ? 'isnet_fp16' : 'isnet_quint8', output: {format: 'image/png'},
-  progress: (key, done, total) => { if (onProgress && key.startsWith('fetch') && total) onProgress(Math.round(done / total * 100)); }
-});
-// Starts the download early, while the person is still choosing and positioning the picture.
-async function preloadBg() {
-  try { const {lib, gpu} = await bgTools(); await lib.preload?.(bgConfig(gpu)); } catch (e) { console.warn(e); }
-}
-async function shrink(src, max) {
-  const img = await image(src), k = max / Math.max(img.width, img.height);
-  if (k >= 1) return src;
-  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
-  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); return c.toDataURL('image/png');
-}
-async function removeBg(src, onProgress) {
-  const {lib, gpu} = await bgTools(), run = lib.removeBackground || lib.default;
-  const input = await toBlob(await shrink(src, 1024));
-  let blob;
-  try { blob = await run(input, bgConfig(gpu, onProgress)); }
-  catch (e) { if (!gpu) throw e; console.warn(e); blob = await run(input, bgConfig(false, onProgress)); }
+// Runs in the visitor's browser. The first use downloads a model, which sw.js then keeps on the device.
+navigator.serviceWorker?.register('sw.js').catch(e => console.warn(e));
+function preloadBg() {}
+async function removeBg(src) {
+  const lib = await import('https://esm.sh/@imgly/background-removal@1.7.0?deps=onnxruntime-web@1.21.0');
+  const blob = await (lib.removeBackground || lib.default)(await toBlob(src));
   return new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(blob); });
 }
