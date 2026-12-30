@@ -32,6 +32,7 @@ function localStore() {
   };
   const lastOwner = async p => p.role === 'owner' && (await people()).filter(x => x.role === 'owner').length < 2;
   return {
+    token: async () => '',
     me,
     signIn: async (email, password) => {
       const p = (await people()).find(x => x.email === email.trim().toLowerCase() && x.password === password);
@@ -90,6 +91,7 @@ function cloudStore() {
       const p = check(await sb.from('staff').select('*').eq('user_id', data.session.user.id).maybeSingle());
       return p && {...p, id:p.user_id};
     },
+    token: async () => (await sb.auth.getSession()).data.session?.access_token || '',
     signIn: async (email, password) => check(await sb.auth.signInWithPassword({email, password})),
     signOut: () => sb.auth.signOut(),
     changePassword: async password => check(await sb.auth.updateUser({password})),

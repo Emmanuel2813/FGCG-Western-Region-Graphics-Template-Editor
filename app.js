@@ -47,7 +47,7 @@ async function home() {
       return el('article', {className:'card'}, el('div', {className:'thumb'}, cv), el('div', {className:'card-body'},
         el('h3', {}, t.name),
         user && el('span', {className:t.listed ? 'badge public' : 'badge'}, t.listed ? 'On home page' : 'Link only'),
-        el('div', {className:'row'}, link('Use template', `#/use/${t.id}`, 'btn primary'), user && copyLink(t.id),
+        el('div', {className:'row'}, link('Use template', `#/use/${t.id}`, 'btn primary'), user && copyLink(t.id), can('edit') && link('Batch', `#/batch/${t.id}`),
           can('edit') && link('Edit', `#/edit/${t.id}`),
           can('remove') && button('Delete', async () => { if (confirm(`Delete "${t.name}"? Its records are kept.`)) { await store.deleteTemplate(t.id); route(); } }, 'danger'))));
     });
@@ -117,6 +117,8 @@ async function builder(id) {
   const found = id && await store.getTemplate(id);
   const doc = found ? structuredClone(found) : {id:uuid(), name:'', listed:false, w:1080, h:1350, bg:'', items:[]};
   await preload(doc);
+  // Templates saved before text boxes had a height get the height of their sample text.
+  doc.items.forEach(i => { if (i.type === 'text' && !i.h) i.h = boxHeight(i); });
   return () => {
     let sel = null, drag = null;
     const cv = canvasFor(doc), ctx = cv.getContext('2d'), format = el('div', {className:'panel'});
@@ -174,7 +176,12 @@ async function builder(id) {
         format.append(
           field(i.ask ? 'Sample answer' : 'Text', el('textarea', {value:i.text, oninput:e => { i.text = e.target.value; draw(); }})),
           field('Font', el('select', {onchange:async e => { i.font = e.target.value; await preload(doc); draw(); }}, ...Object.entries(FONT_GROUPS).map(([g, list]) => el('optgroup', {label:g}, ...list.map(f => el('option', {value:f, selected:f === i.font}, f)))))),
-          el('div', {className:'row'}, num('Size', i, 'size', 6), num('Box width', i, 'w', 20)),
+          el('div', {className:'row'}, num('Font size', i, 'size', 6), num('Box width', i, 'w', 20), num('Box height', i, 'h', 10)),
+          field('Long text', el('select', {onchange:e => { i.fit = e.target.value; draw(); }},
+            ...[['wrap','Wrap onto new lines'], ['line','Keep on one line']].map(([v, t]) => el('option', {value:v, selected:v === (i.fit || 'wrap')}, t)))),
+          el('p', {className:'muted'}, 'All the text stays inside the box. It shrinks only if it cannot fit at your font size.'),
+          field('Vertical position', el('select', {onchange:e => { i.valign = e.target.value; draw(); }},
+            ...[['top','Top'], ['middle','Middle'], ['bottom','Bottom']].map(([v, t]) => el('option', {value:v, selected:v === (i.valign || 'middle')}, t)))),
           el('div', {className:'row'},
             checkbox('Bold', i.bold, async v => { i.bold = v; await preload(doc); draw(); }),
             checkbox('Italic', i.italic, async v => { i.italic = v; await preload(doc); draw(); })),
@@ -220,9 +227,9 @@ async function builder(id) {
       else if (drag.mode === 'rot') i.rot = Math.round(Math.atan2(p.y - i.y, p.x - i.x) * 180 / Math.PI + 90);
       else {
         const l = local(s, p);
-        if (i.type === 'text' || i.type === 'image') {
+        if (i.type === 'image') {
           const f = Math.max(.08, (l.x * s.w / 2 + l.y * drag.h / 2) / ((s.w / 2) ** 2 + (drag.h / 2) ** 2));
-          i.w = s.w * f; if (i.type === 'text') i.size = s.size * f; else i.h = s.h * f;
+          i.w = s.w * f; i.h = s.h * f;
         } else { i.w = Math.max(20, l.x * 2); i.h = Math.max(20, l.y * 2); }
       }
       draw();
@@ -240,7 +247,7 @@ async function builder(id) {
         Object.assign(doc, {bg:p.src, w:p.w, h:p.h}); cv.width = p.w; cv.height = p.h; fitWidth(cv); await preload(doc); draw();
       }),
       el('h2', {}, 'Add'),
-      button('Text', async () => { add({type:'text', text:'Your text', font:'Inter', size:Math.round(doc.w / 14), w:doc.w * .7, bold:true, italic:false, align:'center', leading:1.15}); await preload(doc); draw(); }),
+      button('Text', async () => { add({type:'text', text:'Your text', font:'Inter', size:Math.round(doc.w / 14), w:doc.w * .7, h:Math.round(doc.w / 7), fit:'wrap', valign:'middle', bold:true, italic:false, align:'center', leading:1.15}); await preload(doc); draw(); }),
       button('Picture frame', () => add({type:'image', src:'', w:doc.w * .35, h:doc.w * .35, radius:0})),
       el('div', {className:'row'},
         button('Box', () => add({type:'rect', w:doc.w * .4, h:doc.w * .18, color:'#ed3237', radius:0})),
@@ -272,7 +279,7 @@ async function fill(id) {
     for (const i of asks) {
       const label = i.question + (i.required ? '' : ' (optional)');
       if (i.type === 'text') {
-        form.append(field(label, el('textarea', {maxLength:300, rows:2, oninput:e => { values[i.id] = e.target.value.trim(); changed(); }})));
+        form.append(field(label, el('textarea', {maxLength:2000, rows:2, oninput:e => { values[i.id] = e.target.value.trim(); changed(); }})));
         continue;
       }
       let original = null, cropped = null, cut = null, version = 0;
@@ -336,6 +343,143 @@ async function fill(id) {
   };
 }
 
+/* ---------- Batch: one design per spreadsheet row ---------- */
+// Reads CSV text, including quoted cells. Excel in some regions separates with ; instead of ,
+function parseCsv(text) {
+  text = text.replace(/^\ufeff/, '');
+  const head = text.split(/\r?\n/)[0], sep = [',', ';', '\t'].sort((a, b) => head.split(b).length - head.split(a).length)[0];
+  const rows = [[]]; let cell = '', quoted = false;
+  for (let n = 0; n < text.length; n++) {
+    const c = text[n];
+    if (quoted) { if (c !== '"') cell += c; else if (text[n + 1] === '"') { cell += '"'; n++; } else quoted = false; }
+    else if (c === '"' && !cell) quoted = true;
+    else if (c === sep) { rows.at(-1).push(cell); cell = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[n + 1] === '\n') n++; rows.at(-1).push(cell); cell = ''; rows.push([]); }
+    else cell += c;
+  }
+  rows.at(-1).push(cell); return rows;
+}
+async function readSheetFile(file) {
+  let rows;
+  if (/\.xlsx$/i.test(file.name)) { const out = await readXlsxFile(file); rows = out[0]?.data || out; }
+  else if (/\.(csv|txt)$/i.test(file.name)) rows = parseCsv(await file.text());
+  else throw new Error('Choose a .xlsx or .csv file. Save older .xls files as .xlsx first.');
+  rows = rows.map(r => r.map(v => v == null ? '' : v instanceof Date ? v.toLocaleDateString('en-GB', {timeZone:'UTC'}) : String(v).trim()));
+  return rows.filter(r => r.some(v => v));
+}
+// Google Drive and Dropbox share links point to a web page, so they are turned into picture links.
+function directLink(url) {
+  const drive = /drive\.google\.com\/(?:file\/d\/|.*[?&]id=)([\w-]+)/.exec(url);
+  if (drive) return `https://drive.google.com/thumbnail?id=${drive[1]}&sz=w1600`;
+  return /dropbox\.com/.test(url) ? url.replace(/([?&])dl=0/, '$1raw=1') : url;
+}
+// cell: a web link, or the name of one of the picture files chosen on this page.
+async function fetchPicture(cell, files) {
+  let blob = files.get(cell.toLowerCase());
+  if (!blob) {
+    if (!/^https?:\/\//i.test(cell)) throw new Error(`no chosen picture is named "${cell}"`);
+    const url = directLink(cell);
+    const get = async (target, options) => {
+      const res = await fetch(target, options);
+      if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) throw new Error('not a picture');
+      return res.blob();
+    };
+    try { blob = await get(url); }
+    catch (e) {
+      // Many sites do not let a browser read their pictures, so the site's own server fetches it.
+      try { blob = await get(`/api/image?url=${encodeURIComponent(url)}`, {headers:{authorization:`Bearer ${await store.token()}`}}); }
+      catch (e2) { throw new Error('the picture link could not be downloaded. Check that anyone with the link can view it'); }
+    }
+  }
+  return (await readPicture(new File([blob], 'picture', {type:blob.type || 'image/jpeg'}), 1600)).src;
+}
+
+async function batch(id) {
+  const doc = await store.getTemplate(id);
+  if (!doc) return () => app.append(el('p', {}, 'That template no longer exists. '), link('See all templates', '#/'));
+  await preload(doc);
+  return () => {
+    const asks = doc.items.filter(i => i.ask);
+    if (!asks.length) return app.append(el('p', {}, 'This template has no questions, so there is nothing to fill in from a file. '), link('Edit it', `#/edit/${id}`));
+    // Column titles are the questions; repeated questions get a number.
+    const titles = asks.map((i, n) => { const same = asks.slice(0, n).filter(x => x.question === i.question).length; return same ? `${i.question} (${same + 1})` : i.question; });
+    const norm = s => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    const files = new Map();
+    let rows = [], cols = [], keep = false, strip = false;
+    const info = el('p', {className:'muted'}, 'No file chosen yet.'), problems = el('ul'), preview = canvasFor(doc);
+    const go = button('Make designs (ZIP)', run, 'primary'); go.hidden = true;
+    const sample = () => {
+      const csv = '\ufeff' + titles.map(t => `"${t.replace(/"/g, '""')}"`).join(',') + '\r\n';
+      const url = URL.createObjectURL(new Blob([csv], {type:'text/csv'})); download(url, `${doc.name}_batch.csv`); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    async function choose(file) {
+      const all = await readSheetFile(file), head = (all[0] || []).map(norm);
+      cols = titles.map(t => head.indexOf(norm(t)));
+      const missing = titles.filter((t, n) => cols[n] < 0 && asks[n].required);
+      rows = all.slice(1); go.hidden = true; problems.replaceChildren();
+      if (missing.length) throw new Error(`The file has no column titled: ${missing.join(', ')}`);
+      if (!rows.length) throw new Error('The file has no rows under the titles.');
+      if (rows.length > 300) throw new Error('Use at most 300 rows at a time.');
+      info.textContent = `${file.name}: ${rows.length} row(s) ready.`; go.hidden = false;
+      const values = {};
+      asks.forEach((i, n) => { if (i.type === 'text') values[i.id] = rows[0][cols[n]] || ''; });
+      render(preview.getContext('2d'), doc, {values});
+    }
+    async function run() {
+      const zip = new JSZip(), used = new Map(), failed = []; let made = 0;
+      problems.replaceChildren();
+      for (const [n, row] of rows.entries()) {
+        say(`Making design ${n + 1} of ${rows.length}…`);
+        try {
+          const values = {};
+          for (const [k, i] of asks.entries()) {
+            let v = row[cols[k]] || '';
+            if (!v && i.required) throw new Error(`"${titles[k]}" is empty`);
+            if (v && i.type === 'image') {
+              v = await fetchPicture(v, files);
+              if (i.removal === 'always' || (strip && i.removal !== 'off')) v = await removeBg(v);
+              await image(v);
+            }
+            values[i.id] = v;
+          }
+          const out = canvasFor(doc), ctx = out.getContext('2d'); render(ctx, doc, {values, final:true});
+          const answers = asks.map(i => ({id:i.id, type:i.type, question:i.question, value:values[i.id], isName:!!i.isName}));
+          const base = fileName(answers, doc.name, asks), count = (used.get(base.toLowerCase()) || 0) + 1; used.set(base.toLowerCase(), count);
+          zip.file(`${base}${count > 1 ? `_${count}` : ''}.png`, await new Promise(ok => out.toBlob(ok, 'image/png')));
+          made++;
+          if (keep) {
+            try { await store.addRecord({id:uuid(), template:doc, image:out.toDataURL('image/jpeg', .88), answers}); }
+            catch (e) { console.error(e); failed.push(`Row ${n + 2}: the design was made, but its record was not saved`); }
+          }
+          // Pictures from earlier rows are released so large batches do not run out of memory.
+          for (const i of asks) if (i.type === 'image' && values[i.id]) { cache.delete(values[i.id]); cache.delete(values[i.id] + '#el'); }
+        } catch (e) { console.error(e); failed.push(`Row ${n + 2}: ${e.message || 'could not be made'}`); }
+      }
+      problems.replaceChildren(...failed.map(t => el('li', {}, t)));
+      if (!made) return say('No designs were made. See the list of problems.');
+      const url = URL.createObjectURL(await zip.generateAsync({type:'blob'}));
+      download(url, `${doc.name.replace(/[^\p{L}\p{M}\p{N} _-]/gu, '') || 'designs'}.zip`); setTimeout(() => URL.revokeObjectURL(url), 60000);
+      say(`Done: ${made} of ${rows.length} design(s) are in the ZIP.`);
+    }
+    app.append(el('div', {className:'work fill'}, el('div', {className:'panel questions'},
+      el('h1', {}, `Batch: ${doc.name}`),
+      el('p', {className:'muted'}, '1. Download the sample file. Fill one row per person. Picture columns take a web link or a picture file name.'),
+      button('Download sample file', sample),
+      el('label', {className:'file'}, '2. Upload your CSV or Excel file', el('input', {type:'file', accept:'.csv,.xlsx', onchange:async e => {
+        const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+        try { say(''); await choose(f); } catch (err) { info.textContent = 'No file ready.'; go.hidden = true; say(err.message); }
+      }})),
+      info,
+      asks.some(i => i.type === 'image') && el('label', {}, 'Picture files (only if your file uses file names)', el('input', {type:'file', accept:'image/*', multiple:true, onchange:e => {
+        files.clear(); for (const f of e.target.files) files.set(f.name.toLowerCase(), f);
+      }})),
+      asks.some(i => i.type === 'image' && (i.removal || 'optional') === 'optional') && checkbox('Remove picture backgrounds (slower)', false, v => strip = v),
+      checkbox('Also save these to Records', false, v => keep = v),
+      go, problems), el('div', {className:'stage'}, preview)));
+    fitWidth(preview); render(preview.getContext('2d'), doc, {values:{}});
+  };
+}
+
 /* ---------- Records ---------- */
 async function records() {
   const list = await store.listRecords();
@@ -372,6 +516,7 @@ async function route() {
     if (page === 'use') show = await fill(id);
     else if (page === 'admin') show = user ? await home() : signIn;
     else if (page === 'edit') show = can('edit') ? await builder(id) : signIn;
+    else if (page === 'batch') show = can('edit') ? await batch(id) : signIn;
     else if (page === 'records') show = can('records') ? await records() : signIn;
     else if (page === 'team') show = user ? await team() : signIn;
     else show = await home();

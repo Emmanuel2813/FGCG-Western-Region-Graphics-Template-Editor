@@ -48,16 +48,26 @@ function wrap(t, value, size) {
   }
   return out;
 }
-// An answer longer than the sample text shrinks until it fits the same number of lines.
+// The box has a fixed width and height. The font size the admin chose is the largest used;
+// longer text shrinks until it all fits. fit: 'wrap' (several lines) or 'line' (one line).
+const boxHeight = i => i.h || wrap(i, i.text, i.size).length * i.size * i.leading;
 function layout(t, value) {
-  let size = t.size, lines = wrap(t, value ?? t.text, size);
-  if (value != null) {
-    const max = wrap(t, t.text, t.size).length;
-    while (lines.length > max && size > 8) { size *= .95; lines = wrap(t, value, size); }
-  }
-  return {size, lines, h: lines.length * size * t.leading};
+  const text = value ?? t.text, H = boxHeight(t), one = t.fit === 'line';
+  const flat = text.replace(/\s*\n\s*/g, ' ');
+  const at = size => {
+    measure.font = fontOf(t, size);
+    // Whole words only: shrink before ever splitting a word across two lines.
+    const widest = Math.max(0, ...(one ? [flat] : text.split(/\s+/)).map(w => measure.measureText(w).width));
+    const lines = one ? [flat] : wrap(t, text, size);
+    return {size, lines, h: H, textH: lines.length * size * t.leading, fits: widest <= t.w + .5 && lines.length * size * t.leading <= H + .5};
+  };
+  let best = at(t.size);
+  if (best.fits) return best;
+  let low = 0, high = t.size;
+  for (let n = 0; n < 16; n++) { const mid = (low + high) / 2; if (at(mid).fits) low = mid; else high = mid; }
+  return at(low || high);
 }
-const heightOf = (i, value) => i.type === 'text' ? layout(i, value).h : i.h;
+const heightOf = i => i.type === 'text' ? boxHeight(i) : i.h;
 
 // A second color turns the fill into a gradient across the item's box.
 function paintOf(ctx, i, w, h) {
@@ -93,13 +103,14 @@ function render(ctx, doc, {values, final} = {}) {
       value = values[i.id] || null;
       if (!value) { if (final) continue; faded = true; }
     }
-    const h = heightOf(i, i.type === 'text' ? value : null), x = -i.w / 2, y = -h / 2;
+    const h = heightOf(i), x = -i.w / 2, y = -h / 2;
     ctx.save(); ctx.translate(i.x, i.y); ctx.rotate(i.rot * Math.PI / 180); ctx.globalAlpha = i.opacity * (faded ? .45 : 1); ctx.fillStyle = i.color;
     if (i.type === 'text') {
       const l = layout(i, value);
       ctx.font = fontOf(i, l.size); ctx.textBaseline = 'middle'; ctx.textAlign = i.align;
       const tx = i.align === 'left' ? x : i.align === 'right' ? -x : 0;
-      ctx.fillStyle = paintOf(ctx, i, i.w, h); drawText(ctx, i, l, tx, y);
+      const place = {top: 0, middle: .5, bottom: 1}[i.valign || 'middle'];
+      ctx.fillStyle = paintOf(ctx, i, i.w, h); drawText(ctx, i, l, tx, y + (h - l.textH) * place);
     } else {
       ctx.beginPath();
       shapePath(ctx, i.type === 'oval' ? 'circle' : i.type === 'image' ? shapeOf(i) : 'rect', x, y, i.w, h, i.radius || 0);
