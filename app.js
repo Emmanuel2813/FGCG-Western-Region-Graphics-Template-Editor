@@ -373,23 +373,46 @@ function directLink(url) {
   if (drive) return `https://drive.google.com/thumbnail?id=${drive[1]}&sz=w1600`;
   return /dropbox\.com/.test(url) ? url.replace(/([?&])dl=0/, '$1raw=1') : url;
 }
+// The first bytes show what a file really is. Some storage sites label pictures as plain downloads.
+async function pictureType(blob) {
+  const b = new Uint8Array(await blob.slice(0, 12).arrayBuffer()), text = String.fromCharCode(...b);
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
+  if (text.startsWith('\x89PNG')) return 'image/png';
+  if (text.startsWith('GIF8')) return 'image/gif';
+  if (text.slice(8) === 'WEBP') return 'image/webp';
+  if (text.startsWith('BM')) return 'image/bmp';
+  if (/^ftyp(heic|heix|hevc|mif1|msf1)/.test(text.slice(4))) throw new Error('it is an iPhone HEIC picture, which browsers cannot open. Save it as JPG first');
+  return null;
+}
+async function downloadPicture(url) {
+  const read = async res => {
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || `the link answered with error ${res.status}`);
+    const blob = await res.blob(), type = await pictureType(blob);
+    if (!type) throw new Error('the link opens a web page or another kind of file, not a picture');
+    return new Blob([blob], {type});
+  };
+  // Try straight from the browser first. Many sites do not allow that, so the site's own server is next.
+  try { return await read(await fetch(url)); }
+  catch (e) {
+    if (demo) throw e;
+    const res = await fetch(`/api/image?url=${encodeURIComponent(url)}`, {headers:{authorization:`Bearer ${await store.token()}`}});
+    if (res.status === 404 && !(res.headers.get('content-type') || '').includes('json'))
+      throw new Error('the picture fetcher is missing from your website. Upload api/image.js to GitHub');
+    if (res.status >= 500 && !(res.headers.get('content-type') || '').includes('json'))
+      throw new Error(`the picture fetcher crashed (error ${res.status}). Check the Vercel logs`);
+    return read(res);
+  }
+}
 // cell: a web link, or the name of one of the picture files chosen on this page.
 async function fetchPicture(cell, files) {
-  let blob = files.get(cell.toLowerCase());
+  const isLink = /^https?:\/\//i.test(cell);
+  // A chosen file also matches a link that ends in the same file name.
+  let name = cell;
+  if (isLink) try { name = decodeURIComponent(new URL(cell).pathname.split('/').pop()); } catch (e) {}
+  let blob = files.get(name.toLowerCase());
   if (!blob) {
-    if (!/^https?:\/\//i.test(cell)) throw new Error(`no chosen picture is named "${cell}"`);
-    const url = directLink(cell);
-    const get = async (target, options) => {
-      const res = await fetch(target, options);
-      if (!res.ok || !(res.headers.get('content-type') || '').startsWith('image/')) throw new Error('not a picture');
-      return res.blob();
-    };
-    try { blob = await get(url); }
-    catch (e) {
-      // Many sites do not let a browser read their pictures, so the site's own server fetches it.
-      try { blob = await get(`/api/image?url=${encodeURIComponent(url)}`, {headers:{authorization:`Bearer ${await store.token()}`}}); }
-      catch (e2) { throw new Error('the picture link could not be downloaded. Check that anyone with the link can view it'); }
-    }
+    if (!isLink) throw new Error(`no chosen picture is named "${cell}"`);
+    blob = await downloadPicture(directLink(cell));
   }
   return (await readPicture(new File([blob], 'picture', {type:blob.type || 'image/jpeg'}), 1600)).src;
 }
@@ -470,7 +493,7 @@ async function batch(id) {
         try { say(''); await choose(f); } catch (err) { info.textContent = 'No file ready.'; go.hidden = true; say(err.message); }
       }})),
       info,
-      asks.some(i => i.type === 'image') && el('label', {}, 'Picture files (only if your file uses file names)', el('input', {type:'file', accept:'image/*', multiple:true, onchange:e => {
+      asks.some(i => i.type === 'image') && el('label', {}, 'Picture files (if your file uses file names, or if links fail)', el('input', {type:'file', accept:'image/*', multiple:true, onchange:e => {
         files.clear(); for (const f of e.target.files) files.set(f.name.toLowerCase(), f);
       }})),
       asks.some(i => i.type === 'image' && (i.removal || 'optional') === 'optional') && checkbox('Remove picture backgrounds (slower)', false, v => strip = v),
