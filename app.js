@@ -1,5 +1,5 @@
 const app = document.getElementById('app'), nav = document.getElementById('nav');
-let user = null, visit = 0;
+let user = null, visit = 0, unsaved = false; // unsaved: a batch is being reviewed
 const ROLES = {owner:'Owner', admin:'Admin', editor:'Editor', viewer:'Viewer'};
 const ABOUT = {owner:'Everything, including managing owners and admins', admin:'Templates, records, and managing editors and viewers',
   editor:'Creates and edits templates', viewer:'Sees and exports records'};
@@ -430,7 +430,7 @@ async function batch(id) {
     const files = new Map();
     let rows = [], cols = [], keep = false, strip = false;
     const info = el('p', {className:'muted'}, 'No file chosen yet.'), problems = el('ul'), preview = canvasFor(doc);
-    const go = button('Make designs (ZIP)', run, 'primary'); go.hidden = true;
+    const go = button('Make designs', run, 'primary'); go.hidden = true;
     const sample = () => {
       const csv = '\ufeff' + titles.map(t => `"${t.replace(/"/g, '""')}"`).join(',') + '\r\n';
       const url = URL.createObjectURL(new Blob([csv], {type:'text/csv'})); download(url, `${doc.name}_batch.csv`); setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -449,40 +449,138 @@ async function batch(id) {
       render(preview.getContext('2d'), doc, {values});
     }
     async function run() {
-      const zip = new JSZip(), used = new Map(), failed = []; let made = 0;
-      problems.replaceChildren();
+      const entries = [];
       for (const [n, row] of rows.entries()) {
-        say(`Making design ${n + 1} of ${rows.length}…`);
-        try {
-          const values = {};
-          for (const [k, i] of asks.entries()) {
-            let v = row[cols[k]] || '';
-            if (!v && i.required) throw new Error(`"${titles[k]}" is empty`);
-            if (v && i.type === 'image') {
-              v = await fetchPicture(v, files);
-              if (i.removal === 'always' || (strip && i.removal !== 'off')) v = await removeBg(v);
-              await image(v);
-            }
-            values[i.id] = v;
-          }
-          const out = canvasFor(doc), ctx = out.getContext('2d'); render(ctx, doc, {values, final:true});
-          const answers = asks.map(i => ({id:i.id, type:i.type, question:i.question, value:values[i.id], isName:!!i.isName}));
-          const base = fileName(answers, doc.name, asks), count = (used.get(base.toLowerCase()) || 0) + 1; used.set(base.toLowerCase(), count);
-          zip.file(`${base}${count > 1 ? `_${count}` : ''}.png`, await new Promise(ok => out.toBlob(ok, 'image/png')));
-          made++;
-          if (keep) {
-            try { await store.addRecord({id:uuid(), template:doc, image:out.toDataURL('image/jpeg', .88), answers}); }
-            catch (e) { console.error(e); failed.push(`Row ${n + 2}: the design was made, but its record was not saved`); }
-          }
-          // Pictures from earlier rows are released so large batches do not run out of memory.
-          for (const i of asks) if (i.type === 'image' && values[i.id]) { cache.delete(values[i.id]); cache.delete(values[i.id] + '#el'); }
-        } catch (e) { console.error(e); failed.push(`Row ${n + 2}: ${e.message || 'could not be made'}`); }
+        say(`Preparing design ${n + 1} of ${rows.length}…`);
+        const entry = {row:n + 2, values:{}, original:{}, cropped:{}, notes:[], saved:false};
+        for (const [k, i] of asks.entries()) {
+          const v = row[cols[k]] || '';
+          if (i.type !== 'image') { entry.values[i.id] = v; continue; }
+          if (!v) continue;
+          try { await usePicture(entry, i, await fetchPicture(v, files), strip); }
+          catch (e) { console.error(e); entry.notes.push(`${titles[k]}: ${e.message || 'could not be loaded'}`); }
+        }
+        entries.push(entry);
       }
-      problems.replaceChildren(...failed.map(t => el('li', {}, t)));
-      if (!made) return say('No designs were made. See the list of problems.');
-      const url = URL.createObjectURL(await zip.generateAsync({type:'blob'}));
-      download(url, `${doc.name.replace(/[^\p{L}\p{M}\p{N} _-]/gu, '') || 'designs'}.zip`); setTimeout(() => URL.revokeObjectURL(url), 60000);
-      say(`Done: ${made} of ${rows.length} design(s) are in the ZIP.`);
+      await review(entries);
+    }
+
+    // Sets a new picture for one design. The original is kept so it can be positioned again.
+    async function usePicture(entry, i, src, cut) {
+      entry.original[i.id] = entry.cropped[i.id] = entry.values[i.id] = src;
+      if (i.removal === 'always' || (cut && i.removal !== 'off')) await cutOut(entry, i);
+    }
+    async function cutOut(entry, i) {
+      try { entry.values[i.id] = await removeBg(entry.cropped[i.id]); }
+      catch (e) { console.error(e); say('Background removal failed for one picture. The original is kept.'); }
+    }
+    const missingIn = entry => titles.filter((t, k) => asks[k].required && !entry.values[asks[k].id]);
+    const answersOf = entry => asks.map(i => ({id:i.id, type:i.type, question:i.question, value:entry.values[i.id] || '', isName:!!i.isName}));
+    const nameOf = entry => fileName(answersOf(entry), doc.name, asks);
+    // Draws one design at full size, then releases its pictures so large batches do not run out of memory.
+    // One design is drawn at a time, so one drawing cannot release pictures another still needs.
+    let queue = Promise.resolve();
+    const draw = (entry, final) => queue = queue.catch(() => {}).then(() => drawNow(entry, final));
+    async function drawNow(entry, final) {
+      const used = asks.filter(i => i.type === 'image' && entry.values[i.id]).map(i => entry.values[i.id]);
+      for (const src of used) await image(src);
+      const out = canvasFor(doc); render(out.getContext('2d'), doc, {values:entry.values, final});
+      for (const src of used) { cache.delete(src); cache.delete(src + '#el'); }
+      return out;
+    }
+    const toPng = canvas => new Promise(ok => canvas.toBlob(ok, 'image/png'));
+    function saveBlob(blob, name) { const url = URL.createObjectURL(blob); download(url, name); setTimeout(() => URL.revokeObjectURL(url), 60000); }
+    async function record(entry, out) {
+      if (!keep || entry.saved) return;
+      await store.addRecord({id:uuid(), template:doc, image:out.toDataURL('image/jpeg', .88), answers:answersOf(entry)});
+      entry.saved = true;
+    }
+
+    async function review(entries) {
+      unsaved = true;
+      const cards = el('div', {className:'cards'}), editor = el('div'), top = el('div', {className:'panel questions'});
+      const summary = el('p', {className:'muted'}), problems = el('ul');
+      const update = () => {
+        const bad = entries.filter(e => missingIn(e).length).length;
+        summary.textContent = `${entries.length} design(s). ${bad ? `${bad} need attention and will be left out until fixed.` : 'All are ready to download.'}`;
+      };
+      async function card(entry, node) {
+        const full = await draw(entry), thumb = el('canvas', {width:Math.max(1, Math.round(420 * doc.w / Math.max(doc.w, doc.h))), height:Math.max(1, Math.round(420 * doc.h / Math.max(doc.w, doc.h)))});
+        thumb.getContext('2d').drawImage(full, 0, 0, thumb.width, thumb.height);
+        const missing = missingIn(entry);
+        node.replaceChildren(el('div', {className:'thumb'}, thumb), el('div', {className:'card-body'},
+          el('h3', {}, nameOf(entry)),
+          el('span', {className:missing.length ? 'badge bad' : 'badge public'}, missing.length ? `Row ${entry.row}: needs attention` : `Row ${entry.row}: ready`),
+          ...(missing.length ? [...entry.notes, `Missing: ${missing.join(', ')}`] : []).map(t => el('p', {className:'muted'}, t)),
+          el('div', {className:'row'},
+            button('Edit', () => edit(entry, node), 'primary'),
+            button('Download', async () => {
+              if (missingIn(entry).length) throw new Error('Edit this design and add what is missing first.');
+              const out = await draw(entry, true); await record(entry, out); saveBlob(await toPng(out), `${nameOf(entry)}.png`);
+            }),
+            button('Remove', () => { if (confirm('Leave this design out?')) { entries.splice(entries.indexOf(entry), 1); node.remove(); update(); } }, 'danger'))));
+      }
+      async function edit(entry, node) {
+        const preview = canvasFor(doc), form = el('div', {className:'panel questions'});
+        const show = async () => { const out = await draw(entry); preview.getContext('2d').clearRect(0, 0, doc.w, doc.h); preview.getContext('2d').drawImage(out, 0, 0); entry.saved = false; };
+        let busy = false;
+        const work = async fn => {
+          if (busy) return; busy = true;
+          try { await fn(); await show(); } catch (e) { say(e.message); } finally { busy = false; }
+        };
+        const controls = () => {
+          form.replaceChildren(el('h1', {}, `Edit row ${entry.row}`));
+          asks.forEach((i, k) => {
+            if (i.type === 'text') return void form.append(field(titles[k], el('textarea', {rows:2, maxLength:2000, value:entry.values[i.id], oninput:async e => { entry.values[i.id] = e.target.value.trim(); await show(); }})));
+            const has = !!entry.values[i.id];
+            form.append(el('div', {className:'effects'}, el('h2', {}, titles[k]),
+              filePick(has ? 'Replace picture' : 'Choose picture', f => work(async () => { await usePicture(entry, i, (await readPicture(f, 1600)).src, strip); controls(); })),
+              has && button('Move and zoom picture', () => work(async () => {
+                const c = await crop(entry.original[i.id], i.w / i.h, shapeOf(i), i.radius); if (!c) return;
+                const cut = entry.values[i.id] !== entry.cropped[i.id];
+                entry.cropped[i.id] = entry.values[i.id] = c.src;
+                if (cut) { say('Removing the background…'); await cutOut(entry, i); }
+                say(''); controls();
+              })),
+              has && i.removal !== 'off' && i.removal !== 'always' && checkbox('Remove background', entry.values[i.id] !== entry.cropped[i.id], (on, box) => work(async () => {
+                box.disabled = true;
+                if (on) { say('Removing the background…'); await cutOut(entry, i); say(''); box.checked = entry.values[i.id] !== entry.cropped[i.id]; }
+                else entry.values[i.id] = entry.cropped[i.id];
+                box.disabled = false;
+              }))));
+          });
+          form.append(button('Done', async () => {
+            if (busy) throw new Error('Please wait for the picture to finish.');
+            await card(entry, node); editor.replaceChildren(); cards.hidden = top.hidden = false; update(); say('');
+            node.scrollIntoView({block:'center'});
+          }, 'primary'));
+        };
+        controls(); await show();
+        cards.hidden = top.hidden = true;
+        editor.replaceChildren(el('div', {className:'work fill'}, form, el('div', {className:'stage'}, preview)));
+        fitWidth(preview); scrollTo(0, 0);
+      }
+      top.append(el('h1', {}, `Check your designs: ${doc.name}`), summary,
+        el('div', {className:'row'},
+          button('Download all (ZIP)', async () => {
+            const zip = new JSZip(), used = new Map(), ready = entries.filter(e => !missingIn(e).length), unsavedRows = [];
+            if (!ready.length) throw new Error('No design is ready yet.');
+            for (const [n, entry] of ready.entries()) {
+              say(`Making design ${n + 1} of ${ready.length}…`);
+              const out = await draw(entry, true), base = nameOf(entry), count = (used.get(base.toLowerCase()) || 0) + 1; used.set(base.toLowerCase(), count);
+              zip.file(`${base}${count > 1 ? `_${count}` : ''}.png`, await toPng(out));
+              try { await record(entry, out); } catch (e) { console.error(e); unsavedRows.push(entry.row); }
+            }
+            saveBlob(await zip.generateAsync({type:'blob'}), `${doc.name.replace(/[^\p{L}\p{M}\p{N} _-]/gu, '') || 'designs'}.zip`);
+            problems.replaceChildren(...unsavedRows.map(r => el('li', {}, `Row ${r}: its record was not saved`)));
+            say(`Done: ${ready.length} design(s) are in the ZIP.`);
+          }, 'primary'),
+          button('Start over', () => { if (confirm('Discard these designs and your edits?')) { unsaved = false; route(); } })), problems);
+      for (const [n, entry] of entries.entries()) {
+        say(`Showing design ${n + 1} of ${entries.length}…`);
+        const node = el('article', {className:'card'}); await card(entry, node); cards.append(node);
+      }
+      app.replaceChildren(top, cards, editor); update(); say('');
     }
     app.append(el('div', {className:'work fill'}, el('div', {className:'panel questions'},
       el('h1', {}, `Batch: ${doc.name}`),
@@ -555,5 +653,9 @@ async function route() {
     if (demo) say('Demo mode: nothing is shared yet. See README.md to connect your database.');
   } catch (e) { console.error(e); say(`Could not load this page: ${e.message}`); }
 }
-addEventListener('hashchange', route);
+addEventListener('hashchange', e => {
+  if (unsaved && !confirm('Leave this page? Your batch and its edits will be lost.')) return history.replaceState(null, '', e.oldURL);
+  unsaved = false; route();
+});
+addEventListener('beforeunload', e => { if (unsaved) e.preventDefault(); });
 route();

@@ -60,3 +60,4 @@ dialog{border:0;border-radius:18px;padding:18px;max-width:95vw;box-shadow:0 20px
 dialog::backdrop{background:#120a3599}
 #cropCanvas{touch-action:none;display:block;max-width:100%;margin:0 auto 10px}
 .effects{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--line);padding-top:12px}
+.badge.bad{background:#fdeaea;color:#c01c22}
